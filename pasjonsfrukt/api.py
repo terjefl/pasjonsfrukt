@@ -205,7 +205,8 @@ async def get_index(secret: Optional[str] = None, config: Config = Depends(api_c
                 f'<a class="rss-link" href="{html.escape(video_url)}">Video-feed</a>'
                 f'<a class="btn btn-video" href="pktc://subscribe/{html.escape(video_url_no_proto)}">Pocket Casts (video)</a>'
             )
-        cards.append(f"""
+        cards.append(
+            f"""
         <div class="card">
             <div class="card-title">{html.escape(title)}</div>
             <div class="card-slug">{html.escape(slug)}</div>
@@ -216,7 +217,8 @@ async def get_index(secret: Optional[str] = None, config: Config = Depends(api_c
                 <a class="btn btn-pocketcasts" href="pktc://subscribe/{html.escape(feed_url_no_proto)}">Pocket Casts</a>
             </div>
             {f'<div class="card-links">{video_links}</div>' if video_links else ""}
-        </div>""")
+        </div>"""
+        )
 
     cards_html = "\n".join(cards)
 
