@@ -15,6 +15,12 @@ class Auth:
 class Podcast:
     feed_name: str = "feed"
     most_recent_episodes_limit: Optional[int] = None
+    # Also download the video of video-podcast episodes and serve a separate video feed
+    video: bool = False
+    # Pick the best video variant at or below this height (e.g. 720); None = best available
+    video_max_height: Optional[int] = 1080
+    # Only download video for the N most recent episodes (video files are large); None = all
+    video_episodes_limit: Optional[int] = None
 
 
 @dataclass

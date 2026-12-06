@@ -236,27 +236,52 @@ async def harvest_podcast(client: PodMeClient, config: Config, slug: str):
     published_ids = [e.id for e in episodes]
     harvested_ids = await harvested_episode_ids(client, config, slug)
     to_harvest = [e for e in published_ids if e not in harvested_ids]
+    limit_note = (
+        f" (only looking at {most_recent_episodes_limit} most recent)"
+        if most_recent_episodes_limit is not None
+        else ""
+    )
+    podcast_dir = build_podcast_dir(config, slug)
+    if podcast_dir.is_dir():
+        # left over from before staging existed, or from a publish that was interrupted
+        for f in podcast_dir.glob("*_interim*"):
+            log(f"[INFO] Removing stale interim file: {f.name}")
+            f.unlink()
+        for f in remove_stale(podcast_dir, "*.part"):
+            log(f"[INFO] Removed stale partial file: {f.name}")
+
     if len(to_harvest) == 0:
         log(
             f"[INFO] Nothing new from '{slug}', all available episodes already harvested"
-            f"{f' (only looking at {most_recent_episodes_limit} most recent)' if most_recent_episodes_limit is not None else ''}"
+            f"{limit_note}"
         )
-        return
-    log(
-        f"[INFO] Found {len(to_harvest)} new episode{'s' if len(to_harvest) > 1 else ''} of '{slug}' ready to harvest"
-        f"{f' (only looking at {most_recent_episodes_limit} most recent)' if most_recent_episodes_limit is not None else ''}"
-    )
-    podcast_dir = build_podcast_dir(config, slug)
-    podcast_dir.mkdir(parents=True, exist_ok=True)
+    else:
+        log(
+            f"[INFO] Found {len(to_harvest)} new episode{'s' if len(to_harvest) > 1 else ''} of '{slug}' ready to harvest"
+            f"{limit_note}"
+        )
+        podcast_dir.mkdir(parents=True, exist_ok=True)
+        await harvest_audio(client, config, podcast_dir, to_harvest)
 
-    # left over from before staging existed, or from a publish that was interrupted
-    for f in podcast_dir.glob("*_interim*"):
-        log(f"[INFO] Removing stale interim file: {f.name}")
-        f.unlink()
-    for f in remove_stale(podcast_dir, "*.part"):
-        log(f"[INFO] Removed stale partial file: {f.name}")
+    new_videos = False
+    missing_video_feed = False
+    if config.podcasts[slug].video:
+        new_videos = await harvest_videos(client, config, slug, episodes)
+        aliases = [u.alias for u in config.users] or [None]
+        missing_video_feed = not all(
+            build_podcast_feed_path(config, slug, alias=a, video=True).is_file()
+            for a in aliases
+        )
 
-    # harvest each missing episode
+    if to_harvest or new_videos or missing_video_feed:
+        await sync_slug_feed(
+            client, config, slug, harvested_ids=harvested_ids + to_harvest
+        )
+
+
+async def harvest_audio(
+    client: PodMeClient, config: Config, podcast_dir: Path, to_harvest: list[int]
+):
     download_urls = await client.get_episode_download_url_bulk(to_harvest)
     download_infos = [
         (url, podcast_dir / f"{episode_id}.mp3") for episode_id, url in download_urls
@@ -301,7 +326,63 @@ async def harvest_podcast(client: PodMeClient, config: Config, slug: str):
 
     await asyncio.gather(*[download_one(url, path) for url, path in download_infos])
 
-    await sync_slug_feed(client, config, slug, harvested_ids=harvested_ids + to_harvest)
+
+async def harvest_videos(
+    client: PodMeClient, config: Config, slug: str, episodes: list
+) -> bool:
+    """
+    Download the video of harvested episodes that have one (podcasts with
+    video: true). Episodes without video get a <id>.novideo marker so their
+    playlist is not checked again on every run. A failed video download is
+    retried on the next run; the audio feed is not affected.
+
+    Returns True if any new video file was written.
+    """
+    podcast = config.podcasts[slug]
+    podcast_dir = build_podcast_dir(config, slug)
+    newest_first = sorted(episodes, key=lambda e: e.date_added, reverse=True)
+    if podcast.video_episodes_limit is not None:
+        newest_first = newest_first[: podcast.video_episodes_limit]
+    candidates = [
+        e
+        for e in newest_first
+        if build_podcast_episode_file_path(config, slug, e.id).is_file()
+        and not (podcast_dir / f"{e.id}.unavailable").exists()
+        and not (podcast_dir / f"{e.id}.novideo").exists()
+        and not build_podcast_video_file_path(config, slug, e.id).exists()
+    ]
+    if not candidates:
+        return False
+    log(
+        f"[INFO] Checking {len(candidates)} episode{'s' if len(candidates) > 1 else ''}"
+        f" of '{slug}' for video"
+    )
+    download_urls = await client.get_episode_download_url_bulk(candidates)
+    sem = asyncio.Semaphore(config.api.max_concurrent_downloads)
+    downloaded = []
+
+    async def download_one(episode_id, url):
+        path = build_podcast_video_file_path(config, slug, episode_id)
+        # download to local staging, then publish to the share in one short, atomic copy
+        staged = staging_path_for(path)
+        staged.unlink(missing_ok=True)
+        async with sem:
+            try:
+                if await download_hls_video(
+                    client, url, staged, podcast.video_max_height
+                ):
+                    await asyncio.to_thread(publish_file, staged, path)
+                    downloaded.append(episode_id)
+                else:
+                    (podcast_dir / f"{episode_id}.novideo").touch()
+                    log(f"[INFO] Episode {slug}/{episode_id} has no video")
+            except Exception as e:
+                log(f"[WARN] Video download failed for {slug}/{path.name}: {e}")
+            finally:
+                staged.unlink(missing_ok=True)
+
+    await asyncio.gather(*[download_one(i, url) for i, url in download_urls])
+    return bool(downloaded)
 
 
 async def resolve_redirects(client: PodMeClient, url, max_hops: int = 10) -> URL:
@@ -354,22 +435,117 @@ async def _hls_get(client: PodMeClient, url: str) -> bytes:
         return await resp.read()
 
 
-def _hls_audio_playlist(master_url: str, master: str) -> str:
-    """Pick the audio-only media playlist from an HLS master playlist."""
+def _hls_variants(master_url: str, master: str) -> list[tuple[dict[str, str], str]]:
+    """List the (attributes, absolute URL) of each #EXT-X-STREAM-INF variant."""
     lines = master.splitlines()
-    # Audio-only variant: #EXT-X-STREAM-INF with only an mp4a codec
+    variants = []
     for i, line in enumerate(lines[:-1]):
         if line.startswith("#EXT-X-STREAM-INF"):
-            codecs = _hls_attrs(line).get("CODECS", "")
-            if codecs and all(c.strip().startswith("mp4a") for c in codecs.split(",")):
-                return urljoin(master_url, lines[i + 1].strip())
+            uri = lines[i + 1].strip()
+            if uri and not uri.startswith("#"):
+                variants.append((_hls_attrs(line), urljoin(master_url, uri)))
+    return variants
+
+
+def _hls_codecs(attrs: dict[str, str]) -> list[str]:
+    return [c.strip() for c in attrs.get("CODECS", "").split(",") if c.strip()]
+
+
+def _hls_is_video_variant(attrs: dict[str, str]) -> bool:
+    codecs = _hls_codecs(attrs)
+    return "RESOLUTION" in attrs or any(not c.startswith("mp4a") for c in codecs)
+
+
+def _hls_height(attrs: dict[str, str]) -> int:
+    try:
+        return int(attrs.get("RESOLUTION", "").split("x")[1])
+    except (IndexError, ValueError):
+        return 0
+
+
+def _hls_audio_playlist(master_url: str, master: str) -> str:
+    """Pick the audio-only media playlist from an HLS master playlist."""
+    # Audio-only variant: #EXT-X-STREAM-INF with only an mp4a codec
+    for attrs, uri in _hls_variants(master_url, master):
+        codecs = _hls_codecs(attrs)
+        if codecs and all(c.startswith("mp4a") for c in codecs):
+            return uri
     # Separate audio rendition
-    for line in lines:
+    for line in master.splitlines():
         if line.startswith("#EXT-X-MEDIA") and "TYPE=AUDIO" in line:
             uri = _hls_attrs(line).get("URI")
             if uri:
                 return urljoin(master_url, uri)
     raise RuntimeError("No audio playlist found in HLS master playlist")
+
+
+def _hls_video_variant(
+    master_url: str, master: str, max_height: Optional[int]
+) -> Optional[tuple[dict[str, str], str]]:
+    """
+    Pick the video variant to download: the highest resolution at or below
+    max_height (highest bandwidth on ties). If every variant is taller than
+    max_height, take the smallest. None if the stream has no video.
+    """
+    videos = [
+        v for v in _hls_variants(master_url, master) if _hls_is_video_variant(v[0])
+    ]
+    if not videos:
+        return None
+    allowed = [
+        v for v in videos if max_height is None or _hls_height(v[0]) <= max_height
+    ]
+    if not allowed:
+        smallest = min(_hls_height(a) for a, _ in videos)
+        allowed = [v for v in videos if _hls_height(v[0]) == smallest]
+
+    def bandwidth(attrs):
+        try:
+            return int(attrs.get("BANDWIDTH", 0))
+        except ValueError:
+            return 0
+
+    return max(allowed, key=lambda v: (_hls_height(v[0]), bandwidth(v[0])))
+
+
+def _hls_audio_for_variant(
+    master_url: str, master: str, attrs: dict[str, str]
+) -> Optional[str]:
+    """
+    The audio playlist to mux with a video variant, or None if the variant
+    already carries the audio itself.
+    """
+    group = attrs.get("AUDIO")
+    if group:
+        renditions = []
+        for line in master.splitlines():
+            if line.startswith("#EXT-X-MEDIA") and "TYPE=AUDIO" in line:
+                media = _hls_attrs(line)
+                if media.get("GROUP-ID") == group and media.get("URI"):
+                    renditions.append(media)
+        if renditions:
+            default = next(
+                (m for m in renditions if m.get("DEFAULT") == "YES"), renditions[0]
+            )
+            return urljoin(master_url, default["URI"])
+    if any(c.startswith("mp4a") for c in _hls_codecs(attrs)):
+        return None  # audio muxed into the video variant
+    return _hls_audio_playlist(master_url, master)
+
+
+def describe_hls_video(master: str, master_url: str = "") -> Optional[str]:
+    """Short description of the video variants in a master playlist, or None."""
+    heights = sorted(
+        {
+            _hls_height(a)
+            for a, _ in _hls_variants(master_url, master)
+            if _hls_is_video_variant(a)
+        },
+        reverse=True,
+    )
+    if not heights:
+        return None
+    return ", ".join(f"{h}p" if h else "?" for h in heights)
 
 
 async def _aes128_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
@@ -385,31 +561,14 @@ async def _aes128_decrypt(key: bytes, iv: bytes, data: bytes) -> bytes:
     return out
 
 
-async def download_hls_audio(
-    client: PodMeClient, url, path: Path, concurrency: int = 8
+async def _hls_download_playlist(
+    client: PodMeClient, playlist_url: str, out: Path, label: str, concurrency: int = 8
 ):
     """
-    Download the audio track of an HLS stream.
-
-    Video podcasts (e.g. Papaya) are delivered as an HLS master playlist with
-    video variants and an audio-only playlist of AES-128 encrypted fMP4
-    segments. Downloading the URL directly just saves the playlist text, and
-    ffmpeg (5.1 in the image) stops after the first encrypted fMP4 segment.
-    So fetch and decrypt the audio segments here, concatenate them after the
-    init segment, and let ffmpeg remux the result (no re-encoding) into a
-    regular MP4 container, like the other episodes.
-
-    Relative URIs are resolved with urljoin on plain strings: yarl's join
-    normalises the signed path (%2f -> /), and Akamai then answers 403.
+    Fetch an HLS media playlist of (optionally AES-128 encrypted) fMP4
+    segments and write init segment + decrypted segments to one file.
     """
-    client._ensure_session()
-    master_url = str(url)
-    master = (await _hls_get(client, master_url)).decode()
-    if "#EXT-X-STREAM-INF" in master:
-        playlist_url = _hls_audio_playlist(master_url, master)
-        playlist = (await _hls_get(client, playlist_url)).decode()
-    else:
-        playlist_url, playlist = master_url, master
+    playlist = (await _hls_get(client, playlist_url)).decode()
 
     init_url = None
     segments = []  # (url, key_info, sequence number)
@@ -437,7 +596,7 @@ async def download_hls_audio(
             segments.append((urljoin(playlist_url, line), key_info, sequence))
             sequence += 1
     if not segments:
-        raise RuntimeError("HLS audio playlist has no segments")
+        raise RuntimeError(f"HLS {label} playlist has no segments")
 
     keys: dict[str, bytes] = {}
     for _, info, _ in segments:
@@ -456,37 +615,128 @@ async def download_hls_audio(
         )
         return await _aes128_decrypt(keys[key_url], iv_bytes, data)
 
-    log(f"[INFO] Downloading {len(segments)} HLS audio segments for {path.name}")
+    log(f"[INFO] Downloading {len(segments)} HLS {label} segments for {out.name}")
+    with out.open("wb") as f:
+        if init_url is not None:
+            f.write(await _hls_get(client, init_url))
+        for i in range(0, len(segments), concurrency):
+            batch = segments[i : i + concurrency]
+            for data in await asyncio.gather(*(fetch_segment(*s) for s in batch)):
+                f.write(data)
+
+
+async def _ffmpeg_remux(args: list[str], interim: Path, path: Path):
+    """Run ffmpeg writing to interim, then move it into place at path."""
+    proc = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        *args,
+        str(interim),
+        stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.PIPE,
+    )  # fmt: skip
+    _, stderr = await proc.communicate()
+    if proc.returncode != 0 or not interim.exists() or interim.stat().st_size == 0:
+        raise RuntimeError(
+            f"ffmpeg failed ({proc.returncode}): {stderr.decode(errors='replace')[-500:]}"
+        )
+    interim.replace(path)
+
+
+async def download_hls_audio(client: PodMeClient, url, path: Path):
+    """
+    Download the audio track of an HLS stream.
+
+    Video podcasts (e.g. Papaya) are delivered as an HLS master playlist with
+    video variants and an audio-only playlist of AES-128 encrypted fMP4
+    segments. Downloading the URL directly just saves the playlist text, and
+    ffmpeg (5.1 in the image) stops after the first encrypted fMP4 segment.
+    So fetch and decrypt the audio segments here, concatenate them after the
+    init segment, and let ffmpeg remux the result (no re-encoding) into a
+    regular MP4 container, like the other episodes.
+
+    Relative URIs are resolved with urljoin on plain strings: yarl's join
+    normalises the signed path (%2f -> /), and Akamai then answers 403.
+    """
+    client._ensure_session()
+    master_url = str(url)
+    master = (await _hls_get(client, master_url)).decode()
+    if "#EXT-X-STREAM-INF" in master:
+        playlist_url = _hls_audio_playlist(master_url, master)
+    else:
+        playlist_url = master_url
+
     fragments = path.with_name(f"{path.stem}_interim.frag.mp4")
     interim = path.with_stem(f"{path.stem}_interim")
     try:
-        with fragments.open("wb") as f:
-            if init_url is not None:
-                f.write(await _hls_get(client, init_url))
-            for i in range(0, len(segments), concurrency):
-                batch = segments[i : i + concurrency]
-                for data in await asyncio.gather(*(fetch_segment(*s) for s in batch)):
-                    f.write(data)
-        proc = await asyncio.create_subprocess_exec(
-            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
-            "-i", str(fragments),
-            "-map", "0:a:0", "-vn", "-c:a", "copy",
-            "-map_metadata", "-1",
-            "-f", "mp4", "-brand", "isomiso2mp41",
-            str(interim),
-            stdout=asyncio.subprocess.DEVNULL,
-            stderr=asyncio.subprocess.PIPE,
+        await _hls_download_playlist(client, playlist_url, fragments, "audio")
+        await _ffmpeg_remux(
+            [
+                "-i", str(fragments),
+                "-map", "0:a:0", "-vn", "-c:a", "copy",
+                "-map_metadata", "-1",
+                "-f", "mp4", "-brand", "isomiso2mp41",
+            ],
+            interim,
+            path,
         )  # fmt: skip
-        _, stderr = await proc.communicate()
-        if proc.returncode != 0 or not interim.exists() or interim.stat().st_size == 0:
-            raise RuntimeError(
-                f"ffmpeg failed ({proc.returncode}): {stderr.decode(errors='replace')[-500:]}"
-            )
-        interim.replace(path)
     finally:
         fragments.unlink(missing_ok=True)
         interim.unlink(missing_ok=True)
     log(f"[INFO] Finished downloading HLS audio to {path}")
+
+
+async def download_hls_video(
+    client: PodMeClient, url, path: Path, max_height: Optional[int]
+) -> bool:
+    """
+    Download the video of an HLS video-podcast episode, with its audio, to an
+    MP4 file at path. Same approach as download_hls_audio: fetch and decrypt
+    the fMP4 segments of the chosen video variant (and the audio playlist if
+    the audio is separate) and let ffmpeg mux them without re-encoding.
+
+    Returns False, without downloading anything, if the episode has no video.
+    """
+    client._ensure_session()
+    url = await resolve_redirects(client, url)
+    if not is_hls_url(url):
+        return False
+    master_url = str(url)
+    master = (await _hls_get(client, master_url)).decode()
+    variant = _hls_video_variant(master_url, master, max_height)
+    if variant is None:
+        return False
+    attrs, video_url = variant
+    audio_url = _hls_audio_for_variant(master_url, master, attrs)
+    log(
+        f"[INFO] Video variant for {path.name}: {attrs.get('RESOLUTION', '?')}"
+        f" ({attrs.get('BANDWIDTH', '?')} bit/s"
+        f"{', separate audio' if audio_url else ''})"
+    )
+
+    video_frag = path.with_name(f"{path.stem}_interim.video.frag.mp4")
+    audio_frag = path.with_name(f"{path.stem}_interim.audio.frag.mp4")
+    interim = path.with_stem(f"{path.stem}_interim")
+    try:
+        await _hls_download_playlist(client, video_url, video_frag, "video")
+        args = ["-i", str(video_frag)]
+        if audio_url is not None:
+            await _hls_download_playlist(client, audio_url, audio_frag, "audio")
+            args += ["-i", str(audio_frag), "-map", "0:v:0", "-map", "1:a:0"]
+        else:
+            args += ["-map", "0:v:0", "-map", "0:a:0?"]
+        args += [
+            "-c", "copy",
+            "-map_metadata", "-1",
+            "-movflags", "+faststart",
+            "-f", "mp4",
+        ]  # fmt: skip
+        await _ffmpeg_remux(args, interim, path)
+    finally:
+        video_frag.unlink(missing_ok=True)
+        audio_frag.unlink(missing_ok=True)
+        interim.unlink(missing_ok=True)
+    log(f"[INFO] Finished downloading HLS video to {path}")
+    return True
 
 
 async def harvested_episode_ids(client: PodMeClient, config: Config, slug: str):
@@ -528,9 +778,23 @@ async def check_slug_compatibility(client: PodMeClient, slug: str, episode_count
     download_urls = await client.get_episode_download_url_bulk(episode_ids)
     podme_count = 0
     acast_count = 0
+    video_count = 0
+    client._ensure_session()
     for episode_id, url in download_urls:
+        url = str(url)
         if any(host in url for host in PODME_CDN_HOSTS):
-            print(f"  ✅ {episode_id}: PODME  ({url[:60]}...)")
+            video = None
+            try:
+                resolved = await resolve_redirects(client, url)
+                if is_hls_url(resolved):
+                    master = (await _hls_get(client, str(resolved))).decode()
+                    video = describe_hls_video(master, str(resolved))
+            except Exception as e:
+                video = f"? ({e})"
+            if video:
+                video_count += 1
+            video_note = f"  🎬 video: {video}" if video else ""
+            print(f"  ✅ {episode_id}: PODME  ({url[:60]}...){video_note}")
             podme_count += 1
         elif ACAST_CDN_HOST in url:
             print(f"  ❌ {episode_id}: ACAST  ({url[:60]}...)")
@@ -539,6 +803,11 @@ async def check_slug_compatibility(client: PodMeClient, slug: str, episode_count
             print(f"  ❓ {episode_id}: UNKNOWN ({url[:60]}...)")
     total = podme_count + acast_count
     print(f"\nResultat for '{slug}': {podme_count}/{total} på PodMe-CDN")
+    if video_count:
+        print(
+            f"🎬 {video_count} av {len(download_urls)} episoder har video"
+            f" (kan hentes med 'video: true' i config)"
+        )
     if acast_count == 0:
         print(f"✅ Trygg å legge til – alle episoder er på PodMe-CDN")
     else:
@@ -557,14 +826,22 @@ def build_podcast_dir(config: Config, slug: str):
     return Path(config.yield_dir) / slug
 
 
-def build_podcast_feed_path(config: Config, slug: str, alias: Optional[str] = None):
+def build_podcast_feed_path(
+    config: Config, slug: str, alias: Optional[str] = None, video: bool = False
+):
     base = config.podcasts[slug].feed_name
+    if video:
+        base = f"{base}-video"
     filename = f"{base}-{alias}.xml" if alias else f"{base}.xml"
     return build_podcast_dir(config, slug) / filename
 
 
 def build_podcast_episode_file_path(config: Config, podcast_slug: str, episode_id: int):
     return build_podcast_dir(config, podcast_slug) / f"{episode_id}.mp3"
+
+
+def build_podcast_video_file_path(config: Config, podcast_slug: str, episode_id: int):
+    return build_podcast_dir(config, podcast_slug) / f"{episode_id}.mp4"
 
 
 def build_feed(
@@ -576,7 +853,12 @@ def build_feed(
     image_url: str,
     unavailable_ids: set[int] = None,
     secret: Optional[str] = None,
+    video: bool = False,
 ):
+    """
+    Build the RSS feed. With video=True, episodes that have a video file get
+    it as a video/mp4 enclosure; the rest fall back to the audio file.
+    """
     secret_query_param = (
         f"?secret={secret}"
         if secret is not None
@@ -592,18 +874,27 @@ def build_feed(
             if episode_id in unavailable_ids
             else e.title
         )
+        video_path = build_podcast_video_file_path(config, slug, episode_id)
+        if video and video_path.is_file():
+            enclosure = Enclosure(
+                url=f"{config.host}/{episode_path}.mp4{secret_query_param}",
+                type="video/mp4",
+                length=video_path.stat().st_size,
+            )
+        else:
+            enclosure = Enclosure(
+                url=f"{config.host}/{episode_path}{secret_query_param}",
+                type="audio/mpeg",
+                length=build_podcast_episode_file_path(config, slug, episode_id)
+                .stat()
+                .st_size,
+            )
         items.append(
             Item(
                 title=episode_title,
                 description=e.description,
                 guid=Guid(episode_id, isPermaLink=False),
-                enclosure=Enclosure(
-                    url=f"{config.host}/{episode_path}{secret_query_param}",
-                    type="audio/mpeg",
-                    length=build_podcast_episode_file_path(config, slug, episode_id)
-                    .stat()
-                    .st_size,
-                ),
+                enclosure=enclosure,
                 pubDate=e.date_added,
                 extensions=[
                     iTunesItem(
@@ -613,7 +904,9 @@ def build_feed(
                 ],
             )
         )
-    feed_link = f"{config.host}/{slug}{secret_query_param}"
+    feed_link = f"{config.host}/{slug}{'/video' if video else ''}{secret_query_param}"
+    if video:
+        title = f"{title} (video)"
     feed = Feed(
         title=title,
         link=feed_link,
@@ -648,8 +941,10 @@ async def sync_slug_feed(
         int(f.stem) for f in podcast_dir.glob("*.unavailable") if f.stem.isdigit()
     }
     build_podcast_dir(config, slug).mkdir(parents=True, exist_ok=True)
-    if config.users:
-        for user in config.users:
+    variants = [False, True] if config.podcasts[slug].video else [False]
+    aliases = [(u.alias, u.secret) for u in config.users] or [(None, None)]
+    for video in variants:
+        for alias, secret in aliases:
             feed = build_feed(
                 config,
                 episodes,
@@ -658,26 +953,18 @@ async def sync_slug_feed(
                 podcast_info.description,
                 podcast_info.image_url,
                 unavailable_ids=unavailable_ids,
-                secret=user.secret,
+                secret=secret,
+                video=video,
             )
             write_text_atomic(
-                build_podcast_feed_path(config, slug, alias=user.alias), feed
+                build_podcast_feed_path(config, slug, alias=alias, video=video), feed
             )
-        log(
-            f"[INFO] '{slug}' feed written for {len(config.users)} user{'s' if len(config.users) != 1 else ''}"
-            f" ({len(episodes)} episode{'s' if len(episodes) != 1 else ''})"
-        )
-    else:
-        feed = build_feed(
-            config,
-            episodes,
-            slug,
-            podcast_info.title,
-            podcast_info.description,
-            podcast_info.image_url,
-            unavailable_ids=unavailable_ids,
-        )
-        write_text_atomic(build_podcast_feed_path(config, slug), feed)
-        log(
-            f"[INFO] '{slug}' feed now serving {len(episodes)} episode{'s' if len(episodes) != 1 else ''}"
-        )
+    users_note = (
+        f" for {len(config.users)} user{'s' if len(config.users) != 1 else ''}"
+        if config.users
+        else ""
+    )
+    log(
+        f"[INFO] '{slug}' {'audio and video feeds' if len(variants) > 1 else 'feed'} written{users_note}"
+        f" ({len(episodes)} episode{'s' if len(episodes) != 1 else ''})"
+    )

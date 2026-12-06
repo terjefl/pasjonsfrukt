@@ -161,6 +161,9 @@ podcasts:
   podcast-slug:
     feed_name: "feed"              # Base name for the RSS XML file (default: "feed")
     most_recent_episodes_limit: 50 # Only harvest the N most recent episodes (default: no limit)
+    video: true                    # Also download video and serve a video feed (default: false)
+    video_max_height: 720          # Best video variant at or below this height (default: 1080)
+    video_episodes_limit: 10       # Only download video for the N most recent episodes (default: no limit)
   another-podcast-slug:            # Minimal entry — all settings use defaults
 ```
 
@@ -169,6 +172,20 @@ podcasts:
 File location on disk:
 - Single-secret / no-auth: `yield/{slug}/{feed_name}.xml`
 - Multi-user: `yield/{slug}/{feed_name}-{alias}.xml` per user
+
+#### Video podcasts
+
+Some PodMe podcasts (e.g. Papaya) are video podcasts. Their episodes are delivered as an HLS stream with several video variants and a separate audio track. By default pasjonsfrukt only keeps the audio. With `video: true` on a podcast it also downloads the video:
+
+- The audio feed (`GET /{slug}`) is unchanged, so audio-only apps such as Overcast keep working.
+- A separate video feed is served at `GET /{slug}/video`, with episodes as `video/mp4` enclosures at `GET /{slug}/{episode_id}.mp4`. Episodes that have no video fall back to the audio file in that feed. Pocket Casts, Apple Podcasts and Plex can play it.
+- The video variant is the highest resolution at or below `video_max_height`; the segments are decrypted and muxed with the audio by ffmpeg without re-encoding.
+- Video files are large (about 1 GB per hour at 720p, roughly twice that at 1080p). They are downloaded to the staging directory first, which needs room for about three times the size of an episode per concurrent download. Use `video_episodes_limit` to keep the backlog down; video is only downloaded for episodes whose audio was harvested.
+- Episodes found to have no video get a `{episode_id}.novideo` marker so they are not checked again. A failed video download is retried on the next harvest.
+
+Video files and feeds on disk: `yield/{slug}/{episode_id}.mp4` and `yield/{slug}/{feed_name}-video.xml` (or `{feed_name}-video-{alias}.xml` per user).
+
+`pasjonsfrukt check <slug>` reports which episodes have video and in which resolutions.
 
 ---
 
@@ -179,6 +196,8 @@ File location on disk:
 | `GET /` | HTML index of all configured podcasts |
 | `GET /{slug}` | RSS feed for a podcast |
 | `GET /{slug}/{episode_id}` | Episode audio file |
+| `GET /{slug}/video` | Video feed (podcasts with `video: true`) |
+| `GET /{slug}/{episode_id}.mp4` | Episode video file |
 | `GET /health` | Unauthenticated liveness check (JSON), always 200 while the process answers |
 | `GET /status` | Unauthenticated deep check (JSON), 200 or 503, cached for 60 s |
 
@@ -190,7 +209,7 @@ File location on disk:
 
 `GET /health` is the liveness check for the Docker healthcheck and monitoring (InfraDash, Uptime Kuma). It needs no secret, does no file I/O and has no dependencies, so it returns `200` with `{"status": "ok", "version": ..., "uptime_seconds": ...}` as long as the process answers, also when the share with `yield_dir` is slow or missing.
 
-`GET /status` is the deep check, also without a secret. It returns `200` with `{"status": "ok", ...}` when every podcast has its feed file(s) and the last full `pasjonsfrukt harvest` finished within `api.health_max_harvest_age` seconds (default 10 hours, which covers a nightly pause in the cron schedule) without a persistent failure. Otherwise it returns `503` with the reasons listed in `problems`. A podcast that failed in the last full harvest but not in the one before is listed under `warnings` and does not give `503`; one that fails in two full harvests in a row does. The response also carries `last_harvest`, `last_harvest_age_seconds` and `last_harvest_duration_seconds`, and never includes secrets. The file lookups run in a thread, the result is cached for 60 seconds, and a lookup that takes more than 10 seconds gives `503` instead of hanging.
+`GET /status` is the deep check, also without a secret. It returns `200` with `{"status": "ok", ...}` when every podcast has its feed file(s) (including the video feed for podcasts with `video: true`) and the last full `pasjonsfrukt harvest` finished within `api.health_max_harvest_age` seconds (default 10 hours, which covers a nightly pause in the cron schedule) without a persistent failure. Otherwise it returns `503` with the reasons listed in `problems`. A podcast that failed in the last full harvest but not in the one before is listed under `warnings` and does not give `503`; one that fails in two full harvests in a row does. The response also carries `last_harvest`, `last_harvest_age_seconds` and `last_harvest_duration_seconds`, and never includes secrets. The file lookups run in a thread, the result is cached for 60 seconds, and a lookup that takes more than 10 seconds gives `503` instead of hanging.
 
 `pasjonsfrukt serve` passes extra options to uvicorn, including `--workers N`. Each worker reads the same config file (through `PASJONSFRUKT_CONFIG_FILE`, which `serve` sets), and secrets are redacted from the access log in every worker.
 
@@ -215,10 +234,11 @@ pasjonsfrukt check <slug>
 This fetches the 20 most recent episodes and checks each download URL:
 
 ```
-  ✅ 12345: PODME  (https://dd-podme.akamaized.net/...)
+  ✅ 12345: PODME  (https://dd-podme.akamaized.net/...)  🎬 video: 1080p, 720p, 480p
   ❌ 12346: ACAST  (https://flex2.acast.com/s/...)
 
 Resultat for 'min-serie': 1/2 på PodMe-CDN
+🎬 1 av 2 episoder har video (kan hentes med 'video: true' i config)
 ❌ Ikke trygg – 1 episode er på Acast-CDN og vil feile med 403
 ```
 

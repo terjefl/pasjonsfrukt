@@ -35,7 +35,14 @@ podcasts:
   # Each key is the podcast slug as it appears in the PodMe URL
   # feed_name: base filename for the RSS XML (default: "feed" → feed.xml / feed-<alias>.xml)
   # most_recent_episodes_limit: only harvest the N most recent episodes (default: no limit)
+  # video: also download video for video podcasts and serve GET /<slug>/video (default: false)
+  # video_max_height: best video variant at or below this height (default: 1080)
+  # video_episodes_limit: only download video for the N most recent episodes (default: no limit)
 #  min-serie:
 #    feed_name: "feed"
 #    most_recent_episodes_limit: 50
+#  videopodkast:
+#    video: true
+#    video_max_height: 720
+#    video_episodes_limit: 10
 #  annen-podcast:

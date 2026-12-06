@@ -21,6 +21,7 @@ from .main import (
     as_int,
     build_podcast_feed_path,
     build_podcast_episode_file_path,
+    build_podcast_video_file_path,
     get_secret_query_parameter,
     read_harvest_status,
 )
@@ -194,8 +195,17 @@ async def get_index(secret: Optional[str] = None, config: Config = Depends(api_c
         feed_url_encoded = quote(feed_url, safe="")
         feed_url_no_proto = feed_url.removeprefix("https://").removeprefix("http://")
         desc_html = render_description(description, slug)
-        cards.append(
-            f"""
+        video_links = ""
+        if config.podcasts[slug].video:
+            video_url = f"{config.host}/{slug}/video{secret_param}"
+            video_url_no_proto = video_url.removeprefix("https://").removeprefix(
+                "http://"
+            )
+            video_links = (
+                f'<a class="rss-link" href="{html.escape(video_url)}">Video-feed</a>'
+                f'<a class="btn btn-video" href="pktc://subscribe/{html.escape(video_url_no_proto)}">Pocket Casts (video)</a>'
+            )
+        cards.append(f"""
         <div class="card">
             <div class="card-title">{html.escape(title)}</div>
             <div class="card-slug">{html.escape(slug)}</div>
@@ -205,8 +215,8 @@ async def get_index(secret: Optional[str] = None, config: Config = Depends(api_c
                 <a class="btn btn-overcast" href="overcast://x-callback-url/add?url={feed_url_encoded}">Overcast</a>
                 <a class="btn btn-pocketcasts" href="pktc://subscribe/{html.escape(feed_url_no_proto)}">Pocket Casts</a>
             </div>
-        </div>"""
-        )
+            {f'<div class="card-links">{video_links}</div>' if video_links else ""}
+        </div>""")
 
     cards_html = "\n".join(cards)
 
@@ -231,6 +241,7 @@ async def get_index(secret: Optional[str] = None, config: Config = Depends(api_c
   .btn {{ display: inline-block; padding: 6px 16px; border-radius: 20px; font-size: 0.85rem; font-weight: 500; color: #fff; text-decoration: none; }}
   .btn-overcast {{ background: #fc7e0f; }}
   .btn-pocketcasts {{ background: #f43e37; }}
+  .btn-video {{ background: #6e4bd8; }}
 </style>
 </head>
 <body>
@@ -314,7 +325,9 @@ def compute_status(config: Config) -> tuple[int, dict]:
         slug
         for slug in config.podcasts
         if not all(
-            build_podcast_feed_path(config, slug, alias=a).is_file() for a in aliases
+            build_podcast_feed_path(config, slug, alias=a, video=v).is_file()
+            for a in aliases
+            for v in ([False, True] if config.podcasts[slug].video else [False])
         )
     ]
     if missing_feeds:
@@ -398,6 +411,36 @@ async def get_feed(
     alias = user.alias if user else None
     return await file_response_if_exists(
         build_podcast_feed_path(config, slug, alias=alias), RSSResponse
+    )
+
+
+# Declared before /{podcast_slug}/{episode_id}, which would otherwise match
+# "video" and "<id>.mp4" and reject them as non-integer episode ids.
+@api.get("/{slug}/video")
+async def get_video_feed(
+    slug: str, secret: Optional[str] = None, config: Config = Depends(api_config)
+):
+    user = raise_for_secret(config, secret)
+    raise_for_podcast_slug(config, slug)
+    if not config.podcasts[slug].video:
+        raise HTTPException(status_code=404, detail="Requested resource not found")
+    alias = user.alias if user else None
+    return await file_response_if_exists(
+        build_podcast_feed_path(config, slug, alias=alias, video=True), RSSResponse
+    )
+
+
+@api.get("/{podcast_slug}/{episode_id}.mp4")
+async def get_episode_video(
+    podcast_slug: str,
+    episode_id: int,
+    secret: Optional[str] = None,
+    config: Config = Depends(api_config),
+):
+    raise_for_secret(config, secret)
+    raise_for_podcast_slug(config, podcast_slug)
+    return await file_response_if_exists(
+        build_podcast_video_file_path(config, podcast_slug, episode_id)
     )
 
 
