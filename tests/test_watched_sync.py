@@ -33,8 +33,9 @@ class FakeServices:
     def __init__(self):
         # Overcast
         self.password = "pw"
-        self.export_episodes = {}  # episode id -> (item id, played)
-        self.page_episodes = {}  # episode id -> (item id, title): podcast page only
+        # episode id -> (item id, title, played), in podcast page order
+        self.page_episodes = {}
+        self.page_loads = 0
         self.overcast_marked = []
         # Jellyfin
         self.jf_items = {}  # episode id -> played
@@ -45,9 +46,9 @@ class FakeServices:
         app = web.Application()
         r = app.router
         r.add_post("/login", self.login)
-        r.add_get("/account/export_opml/extended", self.export)
         r.add_get("/podcasts", self.podcasts)
         r.add_get("/p5783612-oe83Cq", self.podcast_page)
+        r.add_get("/p111-other", self.other_podcast_page)
         r.add_get("/+{code}", self.episode_page)
         r.add_post("/podcasts/set_progress/{item}", self.set_progress)
         r.add_get("/Users", self.jf_users)
@@ -72,42 +73,42 @@ class FakeServices:
             resp.set_cookie("o", "session")
         return resp
 
-    async def export(self, request):
+    async def podcasts(self, request):
         if not self.logged_in(request):
-            return web.Response(text="<html><form>Log In</form></html>")
-        eps = "".join(
-            f'<outline type="podcast-episode" overcastId="{item}" title="Ep {e}"'
-            f' enclosureUrl="{HOST}/papaya/{e}?secret=s1"'
-            f'{' played="1"' if played else ""}/>'
-            for e, (item, played) in self.export_episodes.items()
-        )
-        other = (
-            '<outline type="rss" overcastId="1" xmlUrl="https://other.example/feed">'
-            f'<outline type="podcast-episode" overcastId="999" played="1"'
-            f' enclosureUrl="https://other.example/papaya/1"/></outline>'
+            return web.Response(text='<html><form action="/login"></form></html>')
+        cell = (
+            '<a class="feedcell" href="{}"><img class="art" src="x.jpg">'
+            '<div class="cellcontent"><div class="titlestack">'
+            '<div class="title">{}</div></div></div></a>'
         )
         return web.Response(
-            text='<?xml version="1.0"?><opml version="1.0"><body>'
-            f'<outline text="feeds">{other}<outline type="rss" overcastId="5783612"'
-            f' xmlUrl="{HOST}/papaya?secret=s1">{eps}</outline></outline>'
-            "</body></opml>"
+            text='<a href="/account">Account</a>'
+            # another podcast with the same title, listed first: the feed decides
+            + cell.format("/p111-other", "Papaya")
+            + cell.format("/p5783612-oe83Cq", "Papaya")
+            + cell.format("/itunes1/psst", "Psst")
         )
 
-    async def podcasts(self, request):
-        return web.Response(text='<a href="/p5783612-oe83Cq">Papaya</a>')
+    async def other_podcast_page(self, request):
+        return web.Response(text='<a href="https://other.example/papaya">RSS</a>')
 
     async def podcast_page(self, request):
+        assert self.logged_in(request)
+        self.page_loads += 1
         cells = "".join(
             f'<a class="extendedepisodecell usernewepisode" href="/+c{e}">'
             f'<div class="titlestack"><div class="title singleline">{title}</div>'
-            f'<div class="caption2">Dec 3</div></div></a>'
-            for e, (_, title) in self.page_episodes.items()
+            f'<div class="caption2 singleline">Dec 3 &bull; '
+            f'{"played" if played else "73 min"}</div></div></a>'
+            for e, (_, title, played) in self.page_episodes.items()
         )
-        return web.Response(text=f"<html>{cells}</html>")
+        return web.Response(
+            text=f'<html><a href="{HOST}/papaya?secret=s1&amp;x=1">RSS</a>{cells}</html>'
+        )
 
     async def episode_page(self, request):
         e = int(request.match_info["code"].removeprefix("c"))
-        item, _ = self.page_episodes[e]
+        item = self.page_episodes[e][0]
         return web.Response(
             text=f'<audio id="audioplayer" data-item-id="{item}">'
             f'<source src="{HOST}/papaya/{e}?secret=s1" type="audio/mpeg"></audio>'
@@ -170,7 +171,7 @@ class FakePodMe:
         return [
             NS(
                 id=i,
-                title=f"Ep {i}",
+                title=f"Ep {i} ",  # PodMe titles often end in a space
                 description=f"Om episode {i} & <mer>",
                 date_added=datetime(2026, 12, i, 6, tzinfo=timezone.utc),
                 length=time(1, 2, 40),
@@ -221,14 +222,19 @@ def make_config(tmp_path, base, password="pw"):
 @pytest.fixture
 def fake():
     f = FakeServices()
-    # 1: played in Overcast, unplayed in Jellyfin  -> Jellyfin
-    # 2: played in Jellyfin, in the export unplayed -> Overcast (item from export)
-    # 3: played in Jellyfin, not in the export      -> Overcast (item from podcast page)
-    # 4: unplayed on both sides                     -> nothing
-    # 5: played in Overcast, no video               -> nothing
-    f.export_episodes = {1: ("i1", True), 2: ("i2", False), 5: ("i5", True)}
-    # 33 has the same title as 3 and comes first: the enclosure decides
-    f.page_episodes = {33: ("i33", "Ep 3"), 3: ("i3", "Ep 3"), 4: ("i4", "Ep 4")}
+    # 1: played in Overcast, unplayed in Jellyfin -> Jellyfin
+    # 2: played in Jellyfin, unplayed in Overcast  -> Overcast
+    # 3: the same, and 33 has the same title and comes first: the enclosure decides
+    # 4: unplayed on both sides                    -> nothing
+    # 5: played in Overcast, no video              -> nothing
+    f.page_episodes = {
+        1: ("i1", "Ep 1", True),
+        2: ("i2", "Ep 2", False),
+        33: ("i33", "Ep 3", False),
+        3: ("i3", "Ep 3", False),
+        4: ("i4", "Ep 4", False),
+        5: ("i5", "Ep 5", True),
+    }
     f.jf_items = {1: False, 2: True, 3: True, 4: False}
     return f
 
@@ -267,8 +273,8 @@ def test_sync_both_ways_metadata_and_no_ping_pong(tmp_path, fake):
         ]
 
         # the two services now agree; a second run changes nothing
-        fake.export_episodes[2] = ("i2", True)
-        fake.export_episodes[3] = ("i3", True)
+        fake.page_episodes[2] = ("i2", "Ep 2", True)
+        fake.page_episodes[3] = ("i3", "Ep 3", True)
         fake.jf_items[1] = True
         fake.overcast_marked.clear(), fake.jf_marked.clear(), fake.jf_notified.clear()
         assert await ws.run_jellyfin_sync(FakePodMe(), config, ["papaya"]) == {}
@@ -279,7 +285,7 @@ def test_sync_both_ways_metadata_and_no_ping_pong(tmp_path, fake):
         )
 
         # marked unplayed again in Overcast (to listen again): Jellyfin must not undo it
-        fake.export_episodes[2] = ("i2", False)
+        fake.page_episodes[2] = ("i2", "Ep 2", False)
         assert await ws.run_jellyfin_sync(FakePodMe(), config, ["papaya"]) == {}
         assert fake.overcast_marked == []
 
@@ -287,6 +293,14 @@ def test_sync_both_ways_metadata_and_no_ping_pong(tmp_path, fake):
         fake.jf_items[4] = True
         assert await ws.run_jellyfin_sync(FakePodMe(), config, ["papaya"]) == {}
         assert fake.overcast_marked == ["i4"]
+
+        # one podcast page load per run; item ids are looked up once and remembered
+        assert fake.page_loads == 4
+        state = ws.read_sync_state(config, "papaya", "terje")
+        assert state["overcast_page"] == "/p5783612-oe83Cq"
+        assert state["overcast_items"] == {
+            e: [f"/+c{e}", f"i{e}"] for e in (1, 2, 3, 4)
+        }
 
     asyncio.run(run_with_fake(fake, scenario))
 
@@ -298,13 +312,13 @@ def test_late_video_and_not_found_episodes_are_retried(tmp_path, fake):
         # 1 is played in Overcast but its video is not in Jellyfin yet;
         # 4 is watched in Jellyfin but not on the Overcast podcast page yet
         fake.jf_items = {2: False, 4: True}
-        fake.page_episodes = {}
+        fake.page_episodes = {1: ("i1", "Ep 1", True)}
         assert await ws.run_jellyfin_sync(FakePodMe(), config, ["papaya"]) == {}
         assert fake.jf_marked == [] and fake.overcast_marked == []
 
         # Jellyfin has scanned video 1, and Overcast lists episode 4
         fake.jf_items[1] = False
-        fake.page_episodes = {4: ("i4", "Ep 4")}
+        fake.page_episodes = {1: ("i1", "Ep 1", True), 4: ("i4", "Ep 4", False)}
         assert await ws.run_jellyfin_sync(FakePodMe(), config, ["papaya"]) == {}
         assert fake.jf_marked == ["jf1"] and fake.overcast_marked == ["i4"]
 

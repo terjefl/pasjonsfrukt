@@ -9,8 +9,8 @@ tells Jellyfin about new files.
 With watched_sync on a podcast, each harvest compares, per user:
 
 - Jellyfin: the user's played videos (an official API, with an API key).
-- Overcast: the played episodes in the account's extended OPML export. Overcast has no
-  public API; this uses the same endpoints as the overcast.fm web player.
+- Overcast: the played status shown on the podcast's page on overcast.fm. Overcast has
+  no public API; this uses the same pages and requests as its website.
 
 and propagates what is new since the last run: watched in Jellyfin -> marked played in
 Overcast (the app then removes it from the queue and deletes the download), played in
@@ -143,6 +143,12 @@ def _minutes(length) -> Optional[int]:
     return None
 
 
+def clean_title(title: Optional[str]) -> str:
+    """Titles with runs of whitespace collapsed, as Overcast shows them
+    (PodMe titles often end in a space)."""
+    return " ".join((title or "").split())
+
+
 def episode_nfo(episode, podcast_title: str, slug: str) -> str:
     """Jellyfin "movie" NFO for one video episode (read as <id>.nfo next to <id>.mp4)."""
     root = ET.Element("movie")
@@ -153,9 +159,9 @@ def episode_nfo(episode, podcast_title: str, slug: str) -> str:
             el.text = str(text)
 
     date = episode.date_added
-    add("title", episode.title)
+    add("title", clean_title(episode.title))
     # date first, so the default sort by name is chronological
-    add("sorttitle", f"{date:%Y-%m-%d} {episode.title}")
+    add("sorttitle", f"{date:%Y-%m-%d} {clean_title(episode.title)}")
     add("plot", episode.description)
     add("premiered", f"{date:%Y-%m-%d}")
     add("releasedate", f"{date:%Y-%m-%d}")
@@ -201,86 +207,131 @@ async def write_video_metadata(podme, config: Config, slug: str) -> list[int]:
 # --- Overcast ---
 
 
-class _EpisodeCellParser(HTMLParser):
-    """Collect (href, title) of the episode cells on an overcast.fm podcast page."""
+class _LinkParser(HTMLParser):
+    """Collect (href, text, classes) of <a> elements, and the text of child elements
+    with given classes (title, caption2) inside them."""
 
-    def __init__(self):
+    def __init__(self, fields=("title", "caption2")):
         super().__init__()
-        self.cells: list[tuple[str, str]] = []
-        self._href = None
-        self._in_title = False
-        self._title = ""
+        self.fields = fields
+        self.links: list[dict] = []
+        self._link = None
+        self._field = None
+        self._depth = 0
 
     def handle_starttag(self, tag, attrs):
         a = dict(attrs)
         classes = (a.get("class") or "").split()
-        if tag == "a" and "extendedepisodecell" in classes:
-            self._href, self._title = a.get("href"), ""
-        elif tag == "div" and self._href and "title" in classes:
-            self._in_title = True
+        if tag == "a":
+            self._link = {"href": a.get("href") or "", "classes": classes, "text": ""}
+            self._link.update({f: "" for f in self.fields})
+        elif self._link is not None:
+            if self._field is not None:
+                self._depth += 1
+            else:
+                for f in self.fields:
+                    if f in classes:
+                        self._field, self._depth = f, 0
 
     def handle_endtag(self, tag):
-        if tag == "div" and self._in_title:
-            self._in_title = False
-        elif tag == "a" and self._href:
-            self.cells.append((self._href, self._title.strip()))
-            self._href = None
+        if tag == "a" and self._link is not None:
+            for k in ("text", *self.fields):
+                self._link[k] = " ".join(self._link[k].split())
+            self.links.append(self._link)
+            self._link, self._field = None, None
+        elif self._field is not None:
+            if self._depth == 0:
+                self._field = None
+            else:
+                self._depth -= 1
 
     def handle_data(self, data):
-        if self._in_title:
-            self._title += data
+        if self._link is not None:
+            self._link["text"] += data
+            if self._field is not None:
+                self._link[self._field] += data
+
+
+def parse_links(html: str) -> list[dict]:
+    parser = _LinkParser()
+    parser.feed(html)
+    return parser.links
 
 
 class OvercastClient:
+    """
+    overcast.fm through the same pages and requests as its website. The extended OPML
+    export is deliberately not used: it is rate limited (HTTP 429 after a few
+    downloads), while the podcast page shows the played status of every episode.
+    """
+
     def __init__(self, auth: OvercastAuth, session: aiohttp.ClientSession):
         self.auth = auth
         self.session = session
         self.headers = {"User-Agent": USER_AGENT}
         if auth.cookie:
             self.headers["Cookie"] = auth.cookie
-        self._podcasts_page: Optional[str] = None
+        self._pages: dict[str, str] = {}  # one client per run: read each page once
 
     async def _get(self, path: str) -> str:
-        async with self.session.get(OVERCAST_URL + path, headers=self.headers) as resp:
-            if resp.status >= 400:
-                raise SyncError(f"Overcast GET {path} gave HTTP {resp.status}")
-            return await resp.text()
+        if path not in self._pages:
+            async with self.session.get(
+                OVERCAST_URL + path, headers=self.headers
+            ) as resp:
+                if resp.status >= 400:
+                    raise SyncError(f"Overcast GET {path} gave HTTP {resp.status}")
+                self._pages[path] = await resp.text()
+        return self._pages[path]
 
     async def login(self):
-        if self.auth.cookie:
-            return
-        if not (self.auth.email and self.auth.password):
-            raise SyncError("Overcast needs email + password or cookie")
-        async with self.session.post(
-            OVERCAST_URL + "/login",
-            headers=self.headers,
-            data={
-                "then": "podcasts",
-                "email": self.auth.email,
-                "password": self.auth.password,
-            },
-        ) as resp:
-            if resp.status >= 400:
-                raise SyncError(f"Overcast login gave HTTP {resp.status}")
-
-    async def export(self) -> ET.Element:
-        text = await self._get("/account/export_opml/extended")
-        if "<opml" not in text[:2000]:
+        """Log in (unless a cookie is given) and check that the session works."""
+        if not self.auth.cookie:
+            if not (self.auth.email and self.auth.password):
+                raise SyncError("Overcast needs email + password or cookie")
+            async with self.session.post(
+                OVERCAST_URL + "/login",
+                headers=self.headers,
+                data={
+                    "then": "podcasts",
+                    "email": self.auth.email,
+                    "password": self.auth.password,
+                },
+            ) as resp:
+                if resp.status >= 400:
+                    raise SyncError(f"Overcast login gave HTTP {resp.status}")
+        if 'href="/account"' not in await self._get("/podcasts"):
             raise SyncError(
-                "Overcast export is not OPML: not logged in (wrong password or expired cookie?)"
+                "Overcast: not logged in (wrong email/password or expired cookie?)"
             )
-        return ET.fromstring(text)
 
-    async def podcast_page_path(self, overcast_feed_id: str) -> Optional[str]:
-        if self._podcasts_page is None:
-            self._podcasts_page = await self._get("/podcasts")
-        m = re.search(rf'href="(/p{overcast_feed_id}-[^"]+)"', self._podcasts_page)
-        return m.group(1) if m else None
+    async def find_podcast_page(
+        self, podcast_title: str, feed_url: str
+    ) -> Optional[str]:
+        """The path of the podcast page whose feed is ours (feed_url, any query)."""
+        candidates = [
+            link["href"]
+            for link in parse_links(await self._get("/podcasts"))
+            if "feedcell" in link["classes"]
+            and link["title"] == clean_title(podcast_title)
+        ]
+        for path in candidates:
+            for link in parse_links(await self._get(path)):
+                href = link["href"].replace("&amp;", "&")
+                if href == feed_url or href.startswith(feed_url + "?"):
+                    return path
+        return None
 
-    async def episode_cells(self, page_path: str) -> list[tuple[str, str]]:
-        parser = _EpisodeCellParser()
-        parser.feed(await self._get(page_path))
-        return parser.cells
+    async def episode_cells(self, page_path: str) -> list[dict]:
+        """Episodes on a podcast page: href, title and played."""
+        return [
+            {
+                "href": link["href"],
+                "title": link["title"],
+                "played": link["caption2"].endswith("played"),
+            }
+            for link in parse_links(await self._get(page_path))
+            if "extendedepisodecell" in link["classes"]
+        ]
 
     async def episode_item(self, href: str) -> tuple[Optional[str], Optional[str]]:
         """(item id, enclosure URL) from an episode page."""
@@ -311,20 +362,6 @@ def episode_id_from_url(config: Config, slug: str, url: Optional[str]) -> Option
     return int(m.group(1)) if m else None
 
 
-def overcast_feed(
-    config: Config, export: ET.Element, slug: str
-) -> Optional[ET.Element]:
-    """The subscribed feed outline for our audio feed of slug."""
-    feed_url = f"{config.host.rstrip('/')}/{slug}"
-    for outline in export.iter("outline"):
-        if outline.get("type") != "rss":
-            continue
-        url = outline.get("xmlUrl") or ""
-        if url == feed_url or url.startswith(feed_url + "?"):
-            return outline
-    return None
-
-
 # --- Sync ---
 
 
@@ -335,46 +372,59 @@ def sync_state_path(config: Config, slug: str, alias: str) -> Path:
 def read_sync_state(config: Config, slug: str, alias: str) -> dict:
     try:
         data = json.loads(sync_state_path(config, slug, alias).read_text())
-        return {
-            "jellyfin_played": set(data.get("jellyfin_played") or []),
-            "overcast_played": set(data.get("overcast_played") or []),
-        }
     except (FileNotFoundError, ValueError):
-        return {"jellyfin_played": set(), "overcast_played": set()}
+        data = {}
+    return {
+        "jellyfin_played": set(data.get("jellyfin_played") or []),
+        "overcast_played": set(data.get("overcast_played") or []),
+        "overcast_page": data.get("overcast_page"),
+        # episode id -> [href on overcast.fm, Overcast item id], looked up once
+        "overcast_items": {
+            int(k): v for k, v in (data.get("overcast_items") or {}).items()
+        },
+    }
 
 
 def write_sync_state(config: Config, slug: str, alias: str, state: dict):
-    write_text_atomic(
-        sync_state_path(config, slug, alias),
-        json.dumps({k: sorted(v) for k, v in state.items()}, indent=2),
-    )
+    data = {
+        "jellyfin_played": sorted(state["jellyfin_played"]),
+        "overcast_played": sorted(state["overcast_played"]),
+        "overcast_page": state["overcast_page"],
+        "overcast_items": {
+            str(k): v for k, v in sorted(state["overcast_items"].items())
+        },
+    }
+    write_text_atomic(sync_state_path(config, slug, alias), json.dumps(data, indent=2))
 
 
-async def find_overcast_item(
+async def resolve_overcast_items(
+    podme,
     overcast: OvercastClient,
     config: Config,
     slug: str,
-    feed: ET.Element,
-    episode_id: int,
-    title: Optional[str],
-) -> Optional[str]:
+    cells: list[dict],
+    episode_ids,
+    known: dict,
+):
     """
-    Overcast's item id for an episode that is not in the export yet (Overcast only
-    exports episodes the user has interacted with): find its cell on the podcast page
-    by title and confirm on the episode page that the enclosure is ours.
+    Find the Overcast cell and item id of each episode not in `known`: candidates by
+    title, confirmed on the episode page by our enclosure URL (titles can repeat).
+    Adds what it finds to `known`.
     """
-    if not title:
-        return None
-    page = await overcast.podcast_page_path(feed.get("overcastId"))
-    if page is None:
-        return None
-    for href, cell_title in await overcast.episode_cells(page):
-        if cell_title != title:
-            continue
-        item_id, enclosure = await overcast.episode_item(href)
-        if item_id and episode_id_from_url(config, slug, enclosure) == episode_id:
-            return item_id
-    return None
+    missing = [e for e in episode_ids if e not in known]
+    if not missing:
+        return
+    titles = {
+        e.id: clean_title(e.title) for e in await podme.get_episodes_info(missing)
+    }
+    for episode_id in missing:
+        for cell in cells:
+            if cell["title"] != titles.get(episode_id):
+                continue
+            item_id, enclosure = await overcast.episode_item(cell["href"])
+            if item_id and episode_id_from_url(config, slug, enclosure) == episode_id:
+                known[episode_id] = [cell["href"], item_id]
+                break
 
 
 async def sync_user_podcast(
@@ -382,29 +432,16 @@ async def sync_user_podcast(
     config: Config,
     slug: str,
     user: User,
-    export: ET.Element,
     overcast: OvercastClient,
     jellyfin: JellyfinClient,
     jellyfin_user_id: str,
 ):
-    feed = overcast_feed(config, export, slug)
-    if feed is None:
-        log(f"[INFO] Watched sync {user.alias}/{slug}: not subscribed in Overcast")
-        return
-
-    overcast_items: dict[int, str] = {}  # episode id -> Overcast item id
-    overcast_played: set[int] = set()
-    for outline in feed.iter("outline"):
-        if outline.get("type") != "podcast-episode":
-            continue
-        episode_id = episode_id_from_url(config, slug, outline.get("enclosureUrl"))
-        if episode_id is None:
-            continue
-        overcast_items[episode_id] = outline.get("overcastId")
-        if outline.get("played") == "1":
-            overcast_played.add(episode_id)
+    state = read_sync_state(config, slug, user.alias)
+    tag = f"Watched sync {user.alias}/{slug}"
 
     library = await jellyfin.library_id(jellyfin_slug_dir(config, slug))
+    if library is None:
+        log(f"[WARN] {tag}: no Jellyfin library for {jellyfin_slug_dir(config, slug)}")
     jellyfin_items: dict[int, str] = {}  # episode id -> Jellyfin item id
     jellyfin_played: set[int] = set()
     for item in await jellyfin.videos(jellyfin_user_id, library):
@@ -414,31 +451,42 @@ async def sync_user_podcast(
         jellyfin_items[episode_id] = item["Id"]
         if (item.get("UserData") or {}).get("Played"):
             jellyfin_played.add(episode_id)
+    if not jellyfin_items:
+        log(f"[INFO] {tag}: no videos in Jellyfin yet")
+        return
 
-    state = read_sync_state(config, slug, user.alias)
-    to_overcast = sorted((jellyfin_played - state["jellyfin_played"]) - overcast_played)
-    to_jellyfin = sorted(
-        ((overcast_played - state["overcast_played"]) - jellyfin_played)
-        & jellyfin_items.keys()
+    feed_url = f"{config.host.rstrip('/')}/{slug}"
+    page = state["overcast_page"]
+    if page is None:
+        podcast_title = (await podme.get_podcast_info(slug)).title
+        page = await overcast.find_podcast_page(podcast_title, feed_url)
+        if page is None:
+            log(f"[INFO] {tag}: not subscribed to {feed_url} in Overcast")
+            return
+        state["overcast_page"] = page
+    cells = await overcast.episode_cells(page)
+    played_hrefs = {c["href"] for c in cells if c["played"]}
+
+    known = state["overcast_items"]
+    await resolve_overcast_items(
+        podme, overcast, config, slug, cells, jellyfin_items.keys(), known
     )
+    overcast_played = {
+        e for e in jellyfin_items if e in known and known[e][0] in played_hrefs
+    }
 
-    titles = {}
-    missing = [e for e in to_overcast if e not in overcast_items]
-    if missing:
-        titles = {e.id: e.title for e in await podme.get_episodes_info(missing)}
+    to_overcast = sorted((jellyfin_played - state["jellyfin_played"]) - overcast_played)
+    to_jellyfin = sorted((overcast_played - state["overcast_played"]) - jellyfin_played)
 
-    marked_overcast = []
+    marked_overcast, not_found = [], []
     for episode_id in to_overcast:
-        item_id = overcast_items.get(episode_id) or await find_overcast_item(
-            overcast, config, slug, feed, episode_id, titles.get(episode_id)
-        )
-        if item_id is None:
-            log(
-                f"[WARN] Watched sync {user.alias}/{slug}: episode {episode_id} not found in Overcast"
-            )
+        if episode_id not in known:
+            not_found.append(episode_id)
             continue
-        await overcast.mark_played(item_id)
+        await overcast.mark_played(known[episode_id][1])
         marked_overcast.append(episode_id)
+    if not_found:
+        log(f"[WARN] {tag}: not found in Overcast yet: {not_found}")
 
     marked_jellyfin = []
     for episode_id in to_jellyfin:
@@ -446,22 +494,21 @@ async def sync_user_podcast(
         marked_jellyfin.append(episode_id)
 
     # Remember only what has been handled, so the rest is tried again next run: an
-    # episode played in Overcast before its video is in Jellyfin is passed on when the
-    # video shows up, and one not found in Overcast is looked up again.
-    not_found = set(to_overcast) - set(marked_overcast)
-    state["jellyfin_played"] = (jellyfin_played - not_found) | set(marked_jellyfin)
-    state["overcast_played"] = (overcast_played & jellyfin_items.keys()) | set(
-        marked_overcast
-    )
+    # episode not found in Overcast yet is looked up again, and one played in Overcast
+    # before its video reached Jellyfin is passed on when the video shows up.
+    state["jellyfin_played"] = (jellyfin_played - set(not_found)) | set(marked_jellyfin)
+    state["overcast_played"] = overcast_played | set(marked_overcast)
+    # forget items of videos that are gone, so the state does not grow forever
+    state["overcast_items"] = {e: v for e, v in known.items() if e in jellyfin_items}
     write_sync_state(config, slug, user.alias, state)
     if marked_overcast or marked_jellyfin:
         log(
-            f"[INFO] Watched sync {user.alias}/{slug}: {len(marked_overcast)} marked played"
-            f" in Overcast {marked_overcast}, {len(marked_jellyfin)} marked played in"
-            f" Jellyfin {marked_jellyfin}"
+            f"[INFO] {tag}: {len(marked_overcast)} marked played in Overcast"
+            f" {marked_overcast}, {len(marked_jellyfin)} marked played in Jellyfin"
+            f" {marked_jellyfin}"
         )
     else:
-        log(f"[INFO] Watched sync {user.alias}/{slug}: nothing to sync")
+        log(f"[INFO] {tag}: nothing to sync")
 
 
 async def run_jellyfin_sync(podme, config: Config, slugs) -> dict[str, str]:
@@ -504,7 +551,6 @@ async def run_jellyfin_sync(podme, config: Config, slugs) -> dict[str, str]:
                 overcast = OvercastClient(user.overcast, overcast_session)
                 try:
                     await overcast.login()
-                    export = await overcast.export()
                     jellyfin_user_id = await jellyfin.user_id(user.jellyfin_user)
                 except Exception as e:
                     fail(f"{user.alias}/watched-sync", e)
@@ -516,7 +562,6 @@ async def run_jellyfin_sync(podme, config: Config, slugs) -> dict[str, str]:
                             config,
                             slug,
                             user,
-                            export,
                             overcast,
                             jellyfin,
                             jellyfin_user_id,
