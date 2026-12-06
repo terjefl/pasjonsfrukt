@@ -13,6 +13,7 @@ from . import api
 from .api import api as api_app, api_config
 from .async_cli import AsyncTyper
 from .config import config_from_stream
+from .watched_sync import run_jellyfin_sync
 from .main import (
     clean_staging,
     get_podme_client,
@@ -94,6 +95,8 @@ async def harvest(
             failed = await run_per_slug(
                 to_harvest, "Harvest", harvest_podcast, client, config
             )
+            # Jellyfin metadata and Jellyfin <-> Overcast watched sync; never raises
+            sync_errors = await run_jellyfin_sync(client, config, list(to_harvest))
     except Exception as exc:
         log(f"[FAIL] Harvest aborted: {type(exc).__name__}: {exc}")
         if full_run:
@@ -103,7 +106,7 @@ async def harvest(
         raise typer.Exit(code=1)
     # Only a full run (all podcasts) counts as "the last harvest" for /health.
     if full_run:
-        write_harvest_status(config, started, failed)
+        write_harvest_status(config, started, failed, sync_errors=sync_errors)
     log("[INFO] Harvest finished")
     if failed:
         raise typer.Exit(code=1)
@@ -137,6 +140,38 @@ async def sync_feeds(
         to_sync = config.podcasts.keys() if podcast_slugs is None else podcast_slugs
         failed = await run_per_slug(to_sync, "Sync", sync_slug_feed, client, config)
     if failed:
+        raise typer.Exit(code=1)
+
+
+@cli.command("jellyfin-sync")
+async def jellyfin_sync(
+    podcast_slugs: Annotated[
+        Optional[list[str]],
+        typer.Argument(
+            metavar="[PODCAST_SLUG]...",
+        ),
+    ] = None,
+    config_stream: Annotated[
+        Optional[typer.FileText],
+        typer.Option(
+            "--config-file",
+            "-c",
+            encoding="utf-8",
+            help="Configurations file",
+        ),
+    ] = "config.yaml",
+):
+    """
+    Write Jellyfin metadata and sync watched status between Jellyfin and Overcast
+    (also done at the end of every harvest)
+    """
+    config = config_from_stream(config_stream)
+    async with get_podme_client(
+        config.auth.email, config.auth.password, config.api
+    ) as client:
+        slugs = config.podcasts.keys() if podcast_slugs is None else podcast_slugs
+        errors = await run_jellyfin_sync(client, config, list(slugs))
+    if errors:
         raise typer.Exit(code=1)
 
 

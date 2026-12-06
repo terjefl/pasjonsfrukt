@@ -21,6 +21,9 @@ class Podcast:
     video_max_height: Optional[int] = 1080
     # Only download video for the N most recent episodes (video files are large); None = all
     video_episodes_limit: Optional[int] = None
+    # Sync watched/played status between Jellyfin (video) and Overcast (audio) for users
+    # with jellyfin_user and overcast set. Requires video: true and a jellyfin section.
+    watched_sync: bool = False
 
 
 @dataclass
@@ -36,9 +39,30 @@ class ApiConfig:
 
 
 @dataclass
+class JellyfinConfig:
+    url: str  # e.g. http://10.11.12.16:8096
+    api_key: str  # Dashboard -> API Keys
+    media_path: str  # yield_dir as Jellyfin sees it, e.g. /Media01/Podcast/PodMe
+    # Tell Jellyfin about new video files right away instead of waiting for a library scan
+    notify_new_videos: bool = True
+
+
+@dataclass
+class OvercastAuth:
+    # Either email + password (if the Overcast account has them), or the Cookie header
+    # of a logged-in overcast.fm browser session (e.g. from the browser's dev tools),
+    # for accounts that only log in through the app
+    email: Optional[str] = None
+    password: Optional[str] = None
+    cookie: Optional[str] = None
+
+
+@dataclass
 class User:
     alias: str
     secret: str
+    jellyfin_user: Optional[str] = None  # Jellyfin user name, for watched_sync
+    overcast: Optional[OvercastAuth] = None  # Overcast login, for watched_sync
 
 
 @dataclass
@@ -53,6 +77,7 @@ class Config(YAMLWizard):
     disable_index: bool = False
     users: list[User] = field(default_factory=list)
     api: ApiConfig = field(default_factory=ApiConfig)
+    jellyfin: Optional[JellyfinConfig] = None
 
     def __post_init__(self):
         # All Podcast properties are currently optional, but default values need to be initialized

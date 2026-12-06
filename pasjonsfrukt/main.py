@@ -153,7 +153,11 @@ def as_int(value, default: int) -> int:
 
 
 def write_harvest_status(
-    config: Config, started: datetime, failed: list[str], error: Optional[str] = None
+    config: Config,
+    started: datetime,
+    failed: list[str],
+    error: Optional[str] = None,
+    sync_errors: Optional[dict[str, str]] = None,
 ):
     """
     Record the outcome of a full harvest for GET /status.
@@ -185,6 +189,10 @@ def write_harvest_status(
         "failed_streak": failed_streak,
         "previous_failed": previous_failed,
         "error": error,
+        # Jellyfin / watched sync errors ({"<who>/<what>": message}); /status reports
+        # one as a problem when it also failed in the previous run
+        "sync_errors": sync_errors or {},
+        "previous_sync_errors": previous.get("sync_errors") or {},
     }
     write_text_atomic(harvest_status_path(config), json.dumps(status, indent=2))
 

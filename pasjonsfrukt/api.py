@@ -319,6 +319,14 @@ def compute_status(config: Config) -> tuple[int, dict]:
             persistent = failed
         if persistent:
             problems.append(f"podcasts failed in last harvest: {', '.join(persistent)}")
+        sync_errors = status.get("sync_errors")
+        if isinstance(sync_errors, dict):
+            previous_sync = status.get("previous_sync_errors") or {}
+            for key, msg in sync_errors.items():
+                if key in previous_sync:
+                    problems.append(f"sync failing: {key}: {msg}")
+                else:
+                    warnings.append(f"sync failed in last harvest only: {key}: {msg}")
 
     aliases = [u.alias for u in config.users] or [None]
     missing_feeds = [

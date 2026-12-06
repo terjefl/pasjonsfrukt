@@ -187,6 +187,43 @@ Video files and feeds on disk: `yield/{slug}/{episode_id}.mp4` and `yield/{slug}
 
 `pasjonsfrukt check <slug>` reports which episodes have video and in which resolutions.
 
+#### Jellyfin and watched sync with Overcast
+
+Video episodes can be watched in Jellyfin while the audio is listened to in Overcast. With a `jellyfin` section in the config, pasjonsfrukt writes a Jellyfin NFO file (`{episode_id}.nfo`: title, description, date, runtime) next to every video, so Jellyfin shows proper titles without internet lookups, and tells Jellyfin about new videos right away.
+
+With `watched_sync: true` on a podcast (which also needs `video: true`), every harvest syncs played status for each user that has both `jellyfin_user` and `overcast` set:
+
+- watched in Jellyfin → marked played in Overcast (the app then drops it from the queue and deletes the download, as if it had played to the end there)
+- played in Overcast → marked played in Jellyfin
+
+Only changes since the previous run are passed on, so marking an episode unplayed again on one side (to listen again) is not undone by the other side. The state is kept in `yield/{slug}/.watched-sync-{alias}.json`.
+
+```yaml
+jellyfin:
+  url: "http://10.11.12.16:8096"
+  api_key: "<Jellyfin API key>"          # Dashboard → API Keys
+  media_path: "/Media01/Podcast/PodMe"   # yield_dir as Jellyfin sees it
+  notify_new_videos: true                # default
+users:
+  - alias: "terje"
+    secret: "<secret>"
+    jellyfin_user: "terje"
+    overcast:
+      email: "<overcast email>"          # if the account has email + password,
+      password: "<overcast password>"
+      # cookie: "<Cookie header>"        # otherwise a logged-in overcast.fm session
+podcasts:
+  papaya:
+    video: true
+    watched_sync: true
+```
+
+Jellyfin setup, once per video podcast: add a library of type **Movies** with the folder `{media_path}/{slug}` (e.g. `/Media01/Podcast/PodMe/papaya`), with the NFO metadata reader on and the internet metadata downloaders off. The audio files in the same folder are ignored by a video library.
+
+Overcast has no public API. The sync uses the same requests as the overcast.fm website: the extended OPML export (`/account/export_opml/extended`) to read played status, and the web player's `set_progress` with the "finished" value to mark an episode played. If Overcast changes these, the sync stops working (the audio and video feeds are not affected). Overcast's export only lists episodes the user has interacted with; for other episodes the Overcast item is found on the podcast page by title and confirmed by its enclosure URL.
+
+Errors (wrong password, Jellyfin down) never fail a harvest. They are listed in `/status` under `warnings`, and under `problems` when the same sync fails in two full harvests in a row. `pasjonsfrukt jellyfin-sync [slug]...` runs the metadata and sync step on its own.
+
 ---
 
 ### Endpoints

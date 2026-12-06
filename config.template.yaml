@@ -27,6 +27,15 @@ yield_dir: "yield"                  # Directory for downloaded MP3s and generate
 #  max_concurrent_downloads: 3     # Max simultaneous episode downloads (default: 3)
 #  health_max_harvest_age: 36000   # GET /status returns 503 if last harvest is older than this, seconds (default: 10h)
 
+# Jellyfin: NFO metadata for video episodes, and watched sync with Overcast (see README)
+#jellyfin:
+#  url: "http://<jellyfin-host>:8096"
+#  api_key: "<jellyfin-api-key>"
+#  media_path: "/Media01/Podcast/PodMe"   # yield_dir as Jellyfin sees it
+#  notify_new_videos: true
+# Per user, for watched_sync: jellyfin_user: "<name>" and
+#    overcast: {email: "<overcast-email>", password: "<overcast-password>"}
+
 auth:
   email: "<your-email-here>"
   password: "<your-password-here>"
@@ -38,6 +47,7 @@ podcasts:
   # video: also download video for video podcasts and serve GET /<slug>/video (default: false)
   # video_max_height: best video variant at or below this height (default: 1080)
   # video_episodes_limit: only download video for the N most recent episodes (default: no limit)
+  # watched_sync: sync watched (Jellyfin) / played (Overcast) status (needs video and jellyfin; default: false)
 #  min-serie:
 #    feed_name: "feed"
 #    most_recent_episodes_limit: 50
