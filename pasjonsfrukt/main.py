@@ -227,6 +227,17 @@ async def get_podme_client(email: str, password: str, api_config: ApiConfig = No
         await client.__aexit__(None, None, None)
 
 
+async def get_episodes_info(client: PodMeClient, episode_ids) -> list:
+    """
+    client.get_episodes_info, after refreshing the access token once if it has
+    expired. get_episodes_info requests every episode at the same time, and with an
+    expired token each of those requests refreshes it at once; after a long harvest
+    (video downloads) that choked the connection pool and crashed the harvest.
+    """
+    await client.auth_client.async_get_access_token()
+    return await client.get_episodes_info(list(episode_ids))
+
+
 async def harvest_podcast(client: PodMeClient, config: Config, slug: str):
     if slug not in config.podcasts:
         log(f"[FAIL] The slug '{slug}' did not match any podcasts in the config file")
@@ -942,7 +953,7 @@ async def sync_slug_feed(
         if harvested_ids is not None
         else await harvested_episode_ids(client, config, slug)
     )
-    episodes = await client.get_episodes_info(episode_ids)
+    episodes = await get_episodes_info(client, episode_ids)
     podcast_info = await client.get_podcast_info(slug)
     podcast_dir = build_podcast_dir(config, slug)
     unavailable_ids = {

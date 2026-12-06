@@ -32,6 +32,7 @@ from .config import Config, JellyfinConfig, OvercastAuth, User
 from .main import (
     build_podcast_dir,
     build_podcast_video_file_path,
+    get_episodes_info,
     log,
     write_text_atomic,
 )
@@ -191,7 +192,7 @@ async def write_video_metadata(podme, config: Config, slug: str) -> list[int]:
     )
     if not missing:
         return []
-    episodes = await podme.get_episodes_info(missing)
+    episodes = await get_episodes_info(podme, missing)
     podcast_info = await podme.get_podcast_info(slug)
     for e in episodes:
         write_text_atomic(
@@ -415,7 +416,7 @@ async def resolve_overcast_items(
     if not missing:
         return
     titles = {
-        e.id: clean_title(e.title) for e in await podme.get_episodes_info(missing)
+        e.id: clean_title(e.title) for e in await get_episodes_info(podme, missing)
     }
     for episode_id in missing:
         for cell in cells:

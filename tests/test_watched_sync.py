@@ -167,6 +167,12 @@ class FakeServices:
 
 
 class FakePodMe:
+    def __init__(self):
+        self.auth_client = NS(async_get_access_token=self.token)
+
+    async def token(self):
+        return "token"
+
     async def get_episodes_info(self, ids):
         return [
             NS(
@@ -375,3 +381,29 @@ def test_episode_id_from_url():
         ws.episode_id_from_url(config, "papaya", f"{HOST}/papayax/1?secret=a") is None
     )
     assert ws.episode_id_from_url(config, "papaya", "https://other/papaya/1") is None
+
+
+def test_get_episodes_info_refreshes_an_expired_token_once():
+    """podme_api fetches every episode at once; with an expired token each request
+    would refresh it at the same time. The token must be refreshed once, first."""
+    from pasjonsfrukt.main import get_episodes_info
+
+    class Client:
+        def __init__(self):
+            self.expired, self.refreshes = True, 0
+            self.auth_client = NS(async_get_access_token=self.token)
+
+        async def token(self):
+            if self.expired:
+                self.refreshes += 1
+                await asyncio.sleep(0.01)
+                self.expired = False
+            return "token"
+
+        async def get_episodes_info(self, ids):
+            await asyncio.gather(*(self.token() for _ in ids))
+            return ids
+
+    client = Client()
+    assert asyncio.run(get_episodes_info(client, [1, 2, 3])) == [1, 2, 3]
+    assert client.refreshes == 1
