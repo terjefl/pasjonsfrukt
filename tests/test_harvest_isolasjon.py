@@ -108,6 +108,25 @@ async def test_completed_download_appears_in_one_step(setup, monkeypatch):
     assert list(staging.iterdir()) == []
 
 
+async def test_missing_feed_is_written_even_with_nothing_new(setup, monkeypatch):
+    """Episodes already on disk (e.g. moved from an old slug) but no feed yet."""
+    staging, cfg, podcast_dir = setup
+    podcast_dir.mkdir(parents=True)
+    (podcast_dir / "101.mp3").write_bytes(b"a")
+    synced = []
+
+    async def record_feed(client, config, slug, **kw):
+        synced.append(slug)
+        main.build_podcast_feed_path(config, slug).write_text("<rss/>")
+
+    monkeypatch.setattr(main, "sync_slug_feed", record_feed)
+    client = FakeClient(fail_midway=False, seen_final=[])
+    await main.harvest_podcast(client, cfg, "alpha")
+    assert synced == ["alpha"]
+    await main.harvest_podcast(client, cfg, "alpha")
+    assert synced == ["alpha"]  # nothing new and the feed exists: not rewritten
+
+
 def test_publish_failure_removes_part(tmp_path, monkeypatch):
     src = tmp_path / "src"
     src.write_bytes(b"data")

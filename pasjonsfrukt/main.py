@@ -282,17 +282,18 @@ async def harvest_podcast(client: PodMeClient, config: Config, slug: str):
         podcast_dir.mkdir(parents=True, exist_ok=True)
         await harvest_audio(client, config, podcast_dir, to_harvest)
 
-    new_videos = False
-    missing_video_feed = False
-    if config.podcasts[slug].video:
-        new_videos = await harvest_videos(client, config, slug, episodes)
-        aliases = [u.alias for u in config.users] or [None]
-        missing_video_feed = not all(
-            build_podcast_feed_path(config, slug, alias=a, video=True).is_file()
-            for a in aliases
-        )
+    video = config.podcasts[slug].video
+    new_videos = video and await harvest_videos(client, config, slug, episodes)
+    # a feed can be missing with nothing new: video just turned on, a new user, or
+    # episodes moved here from another slug
+    aliases = [u.alias for u in config.users] or [None]
+    missing_feed = not all(
+        build_podcast_feed_path(config, slug, alias=a, video=v).is_file()
+        for a in aliases
+        for v in ((False, True) if video else (False,))
+    )
 
-    if to_harvest or new_videos or missing_video_feed:
+    if to_harvest or new_videos or missing_feed:
         await sync_slug_feed(
             client, config, slug, harvested_ids=harvested_ids + to_harvest
         )
