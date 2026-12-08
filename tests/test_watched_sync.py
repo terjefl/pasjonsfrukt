@@ -135,7 +135,11 @@ class FakeServices:
         return web.json_response(
             [
                 {"Name": "Filmer", "Locations": ["/Media02/Film"], "ItemId": "lib0"},
-                {"Name": "Papaya", "Locations": [f"{MEDIA}/papaya"], "ItemId": "lib1"},
+                {
+                    "Name": "Papaya",
+                    "Locations": [f"{MEDIA}/papaya/video"],
+                    "ItemId": "lib1",
+                },
             ]
         )
 
@@ -145,12 +149,16 @@ class FakeServices:
         items = [
             {
                 "Id": f"jf{e}",
-                "Path": f"{MEDIA}/papaya/{e}.mp4",
+                "Path": f"{MEDIA}/papaya/video/{e}.mp4",
                 "UserData": {"Played": p},
             }
             for e, p in self.jf_items.items()
         ] + [
-            {"Id": "x", "Path": f"{MEDIA}/papaya/14.nfo", "UserData": {"Played": True}}
+            {
+                "Id": "x",
+                "Path": f"{MEDIA}/papaya/video/14.nfo",
+                "UserData": {"Played": True},
+            }
         ]
         return web.json_response({"Items": items})
 
@@ -250,9 +258,11 @@ def setup_files(config):
     p.mkdir(parents=True)
     for e in (1, 2, 3, 4, 5):
         (p / f"{e}.mp3").write_bytes(b"a")
+    v = p / "video"
+    v.mkdir()
     for e in (1, 2, 3, 4):
-        (p / f"{e}.mp4").write_bytes(b"v")
-    return p
+        (v / f"{e}.mp4").write_bytes(b"v")
+    return v
 
 
 def test_sync_both_ways_metadata_and_no_ping_pong(tmp_path, fake):
@@ -275,7 +285,7 @@ def test_sync_both_ways_metadata_and_no_ping_pong(tmp_path, fake):
         )
         assert "&amp; &lt;mer&gt;" in nfo and "<runtime>63</runtime>" in nfo
         assert sorted(fake.jf_notified) == [
-            f"{MEDIA}/papaya/{e}.mp4" for e in (1, 2, 3, 4)
+            f"{MEDIA}/papaya/video/{e}.mp4" for e in (1, 2, 3, 4)
         ]
 
         # the two services now agree; a second run changes nothing

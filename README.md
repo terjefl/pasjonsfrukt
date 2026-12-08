@@ -179,17 +179,17 @@ Some PodMe podcasts (e.g. Papaya) are video podcasts. Their episodes are deliver
 
 - The audio feed (`GET /{slug}`) is unchanged, so audio-only apps such as Overcast keep working.
 - A separate video feed is served at `GET /{slug}/video`, with episodes as `video/mp4` enclosures at `GET /{slug}/{episode_id}.mp4`. Episodes that have no video fall back to the audio file in that feed. Pocket Casts, Apple Podcasts and Plex can play it.
-- The video variant is the highest resolution at or below `video_max_height`; the segments are decrypted and muxed with the audio by ffmpeg without re-encoding.
+- The video variant is the highest resolution at or below `video_max_height`; the segments are decrypted and muxed with the audio by ffmpeg. The video is not re-encoded. The audio is: PodMe's audio segments overlap by one AAC frame each, which makes players that play the samples back to back (Jellyfin Web, Apple TV) drift about 2.4 seconds per hour out of sync, so ffmpeg drops the overlap and encodes the audio again at 128 kbit/s.
 - Video files are large (about 1 GB per hour at 720p, roughly twice that at 1080p). They are downloaded to the staging directory first, which needs room for about three times the size of an episode per concurrent download. Use `video_episodes_limit` to keep the backlog down; video is only downloaded for episodes whose audio was harvested.
 - Episodes found to have no video get a `{episode_id}.novideo` marker so they are not checked again. A failed video download is retried on the next harvest.
 
-Video files and feeds on disk: `yield/{slug}/{episode_id}.mp4` and `yield/{slug}/{feed_name}-video.xml` (or `{feed_name}-video-{alias}.xml` per user).
+Video files and feeds on disk: `yield/{slug}/video/{episode_id}.mp4` and `yield/{slug}/{feed_name}-video.xml` (or `{feed_name}-video-{alias}.xml` per user).
 
 `pasjonsfrukt check <slug>` reports which episodes have video and in which resolutions.
 
 #### Jellyfin and watched sync with Overcast
 
-Video episodes can be watched in Jellyfin while the audio is listened to in Overcast. With a `jellyfin` section in the config, pasjonsfrukt writes a Jellyfin NFO file (`{episode_id}.nfo`: title, description, date, runtime) next to every video, so Jellyfin shows proper titles without internet lookups, and tells Jellyfin about new videos right away.
+Video episodes can be watched in Jellyfin while the audio is listened to in Overcast. With a `jellyfin` section in the config, pasjonsfrukt writes a Jellyfin NFO file (`video/{episode_id}.nfo`: title, description, date, runtime) next to every video, so Jellyfin shows proper titles without internet lookups, and tells Jellyfin about new videos right away.
 
 With `watched_sync: true` on a podcast (which also needs `video: true`), every harvest syncs played status for each user that has both `jellyfin_user` and `overcast` set:
 
@@ -218,7 +218,7 @@ podcasts:
     watched_sync: true
 ```
 
-Jellyfin setup, once per video podcast: add a library of type **Movies** with the folder `{media_path}/{slug}` (e.g. `/Media01/Podcast/PodMe/papaya`), with the NFO metadata reader on and the internet metadata downloaders off. The audio files in the same folder are ignored by a video library.
+Jellyfin setup, once per video podcast: add a library of type **Movies** with the folder `{media_path}/{slug}/video` (e.g. `/Media01/Podcast/PodMe/papaya/video`), with the NFO metadata reader on and the internet metadata downloaders off. The videos have a folder of their own because Jellyfin takes an audio file with the same name next to a video (`{episode_id}.mp3`) as an extra audio track of the video, and lists it first; Apple TV then fails to play it.
 
 Overcast has no public API. The sync uses the same pages and requests as the overcast.fm website: the podcast's page, found in the subscription list by title and confirmed by our feed link, for played status, and the web player's `set_progress` with the "finished" value to mark an episode played. Each video's Overcast episode is found on that page by title and confirmed by its enclosure URL, once, and remembered in `.watched-sync-<alias>.json`. That is one podcast page per podcast per harvest. The account's OPML export is not used, because Overcast rate limits it. If Overcast changes these pages, the sync stops working; the audio and video feeds are not affected.
 

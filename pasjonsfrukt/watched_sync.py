@@ -31,6 +31,7 @@ import aiohttp
 from .config import Config, JellyfinConfig, OvercastAuth, User
 from .main import (
     build_podcast_dir,
+    build_podcast_video_dir,
     build_podcast_video_file_path,
     get_episodes_info,
     log,
@@ -118,7 +119,8 @@ class JellyfinClient:
 
 
 def jellyfin_slug_dir(config: Config, slug: str) -> str:
-    return f"{config.jellyfin.media_path.rstrip('/')}/{slug}"
+    """The podcast's video folder (see build_podcast_video_dir) as Jellyfin sees it."""
+    return f"{config.jellyfin.media_path.rstrip('/')}/{slug}/video"
 
 
 def jellyfin_video_path(config: Config, slug: str, episode_id: int) -> str:
@@ -182,12 +184,12 @@ def episode_nfo(episode, podcast_title: str, slug: str) -> str:
 
 async def write_video_metadata(podme, config: Config, slug: str) -> list[int]:
     """Write <id>.nfo for every video that has none. Returns the episode ids."""
-    podcast_dir = build_podcast_dir(config, slug)
-    if not podcast_dir.is_dir():
+    video_dir = build_podcast_video_dir(config, slug)
+    if not video_dir.is_dir():
         return []
     missing = sorted(
         int(f.stem)
-        for f in podcast_dir.glob("*.mp4")
+        for f in video_dir.glob("*.mp4")
         if f.stem.isdigit() and not f.with_suffix(".nfo").exists()
     )
     if not missing:
@@ -196,7 +198,7 @@ async def write_video_metadata(podme, config: Config, slug: str) -> list[int]:
     podcast_info = await podme.get_podcast_info(slug)
     for e in episodes:
         write_text_atomic(
-            podcast_dir / f"{e.id}.nfo", episode_nfo(e, podcast_info.title, slug)
+            video_dir / f"{e.id}.nfo", episode_nfo(e, podcast_info.title, slug)
         )
     log(
         f"[INFO] Wrote Jellyfin metadata for {len(episodes)} '{slug}' video"

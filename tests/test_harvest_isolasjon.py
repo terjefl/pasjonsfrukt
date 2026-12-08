@@ -217,3 +217,12 @@ def test_harvest_mode_starts_only_cron(tmp_path):
 def test_unknown_mode_fails(tmp_path):
     r, started, _ = _run_entrypoint(tmp_path, "both")
     assert r.returncode == 64 and started == []
+
+
+def test_videos_live_apart_from_the_audio(setup):
+    """Next to <id>.mp3, Jellyfin takes the audio file as an extra audio track of <id>.mp4."""
+    _, cfg, podcast_dir = setup
+    video = main.build_podcast_video_file_path(cfg, "alpha", 101)
+    audio = main.build_podcast_episode_file_path(cfg, "alpha", 101)
+    assert video == podcast_dir / "video" / "101.mp4"
+    assert audio.parent == podcast_dir and video.parent != audio.parent

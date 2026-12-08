@@ -705,6 +705,18 @@ async def download_hls_audio(client: PodMeClient, url, path: Path):
     log(f"[INFO] Finished downloading HLS audio to {path}")
 
 
+# PodMe's HLS audio segments (32 s) each hold one AAC frame too many: the
+# segments overlap by ~21 ms. Players that follow the timestamps are fine, but
+# players that play the audio samples back to back (Jellyfin Web, Apple TV)
+# drift ~2.4 s per hour behind the picture. So the audio of a video is
+# re-encoded with aresample dropping the overlap, which makes it contiguous
+# again; the video stream is still copied as it is.
+VIDEO_AUDIO_ARGS = [
+    "-af", "aresample=async=1:min_hard_comp=0.01:first_pts=0",
+    "-c:a", "aac", "-b:a", "128k",
+]  # fmt: skip
+
+
 async def download_hls_video(
     client: PodMeClient, url, path: Path, max_height: Optional[int]
 ) -> bool:
@@ -745,7 +757,8 @@ async def download_hls_video(
         else:
             args += ["-map", "0:v:0", "-map", "0:a:0?"]
         args += [
-            "-c", "copy",
+            "-c:v", "copy",
+            *VIDEO_AUDIO_ARGS,
             "-map_metadata", "-1",
             "-movflags", "+faststart",
             "-f", "mp4",
@@ -860,8 +873,19 @@ def build_podcast_episode_file_path(config: Config, podcast_slug: str, episode_i
     return build_podcast_dir(config, podcast_slug) / f"{episode_id}.mp3"
 
 
+def build_podcast_video_dir(config: Config, podcast_slug: str):
+    """
+    Videos (and their Jellyfin .nfo files) live in a subfolder of their own,
+    which is what the Jellyfin library points at. Next to <id>.mp3, Jellyfin
+    would take the audio file as an external audio track of <id>.mp4 (listed
+    first), which made Apple TV fail to play and Jellyfin Web pick the wrong
+    audio.
+    """
+    return build_podcast_dir(config, podcast_slug) / "video"
+
+
 def build_podcast_video_file_path(config: Config, podcast_slug: str, episode_id: int):
-    return build_podcast_dir(config, podcast_slug) / f"{episode_id}.mp4"
+    return build_podcast_video_dir(config, podcast_slug) / f"{episode_id}.mp4"
 
 
 def build_feed(
